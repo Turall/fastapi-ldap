@@ -1,8 +1,29 @@
 import asyncio
+import hashlib
+import hmac
+import secrets
 import time
 from typing import Optional
 
 logger = None
+
+# Per-process secret: cache keys cannot be precomputed or reused across restarts,
+# and the cache never stores plaintext passwords.
+_KEY_SECRET = secrets.token_bytes(32)
+
+
+def make_auth_cache_key(username: str, password: str) -> str:
+    """Build a cache key bound to both username and password.
+
+    A cache hit therefore proves the caller presented the same credentials that
+    previously authenticated successfully; a wrong password simply misses.
+    """
+    digest = hmac.new(
+        _KEY_SECRET,
+        f"{len(username)}:{username}:{password}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"auth:{digest}"
 
 
 class AuthCache:

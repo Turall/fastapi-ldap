@@ -5,7 +5,7 @@ from typing import Annotated, Any, AsyncIterator, Callable, Coroutine, Optional
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-from fastapi_ldap.cache import AuthCache
+from fastapi_ldap.cache import AuthCache, make_auth_cache_key
 from fastapi_ldap.client import LDAPClient, _normalize_ldap_attribute
 from fastapi_ldap.config import LDAPSettings
 from fastapi_ldap.exceptions import (
@@ -22,6 +22,23 @@ _settings: Optional[LDAPSettings] = None
 
 # HTTP Basic Auth scheme
 _security = HTTPBasic()
+
+
+async def _refresh_user_groups(client: LDAPClient, user: LDAPUser) -> LDAPUser:
+    """Re-fetch group membership so cached auth reflects current LDAP state."""
+    groups = await client.get_user_groups(user.dn, username=user.username)
+    fresh_groups = frozenset(groups)
+    if fresh_groups == user.groups:
+        return user
+
+    return LDAPUser(
+        dn=user.dn,
+        username=user.username,
+        email=user.email,
+        display_name=user.display_name,
+        groups=fresh_groups,
+        attributes=user.attributes,
+    )
 
 
 class LDAPAuth:
@@ -74,12 +91,15 @@ class LDAPAuth:
         if not client:
             raise LDAPConnectionError("LDAP client not initialized")
 
-        cache_key = f"auth:{username}"
+        cache_key = make_auth_cache_key(username, password)
         if cache:
             cached_user = await cache.get(cache_key)
             if cached_user:
                 logger.debug(f"Cache hit for user: {username}")
-                return cached_user  # type: ignore
+                user = await _refresh_user_groups(client, cached_user)  # type: ignore[arg-type]
+                if user is not cached_user:
+                    await cache.set(cache_key, user)
+                return user
 
         user_attrs = await client.authenticate(username, password)
         if not user_attrs:
@@ -136,12 +156,15 @@ async def get_current_user(
         )
 
     try:
-        cache_key = f"auth:{credentials.username}"
+        cache_key = make_auth_cache_key(credentials.username, credentials.password)
         if _cache:
             cached_user = await _cache.get(cache_key)
             if cached_user:
                 logger.debug(f"Cache hit for user: {credentials.username}")
-                return cached_user  # type: ignore
+                user = await _refresh_user_groups(_client, cached_user)  # type: ignore[arg-type]
+                if user is not cached_user:
+                    await _cache.set(cache_key, user)
+                return user
 
         user_attrs = await _client.authenticate(credentials.username, credentials.password)
         if not user_attrs:

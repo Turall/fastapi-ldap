@@ -104,11 +104,41 @@ class TestLDAPAuth:
             groups=frozenset(["admins"]),
         )
         mock_cache.get = AsyncMock(return_value=cached_user)
+        mock_client.get_user_groups = AsyncMock(return_value=["admins"])
 
         user2 = await auth.authenticate_user("testuser", "password")
 
         assert user2 == cached_user
         assert mock_client.authenticate.call_count == 1
+        mock_client.get_user_groups.assert_called_with(
+            "cn=testuser,dc=example,dc=com",
+            username="testuser",
+        )
+
+    @pytest.mark.asyncio
+    async def test_authenticate_user_cache_hit_refreshes_groups(self, ldap_settings):
+        ldap_settings.cache_enabled = True
+        auth = LDAPAuth(ldap_settings)
+        mock_client = AsyncMock(spec=LDAPClient)
+        mock_cache = AsyncMock(spec=AuthCache)
+
+        cached_user = LDAPUser(
+            dn="cn=testuser,dc=example,dc=com",
+            username="testuser",
+            groups=frozenset(["admins"]),
+        )
+        mock_cache.get = AsyncMock(return_value=cached_user)
+        mock_client.get_user_groups = AsyncMock(return_value=["users"])
+
+        auth._client = mock_client
+        auth._cache = mock_cache
+
+        user = await auth.authenticate_user("testuser", "password")
+
+        assert user is not None
+        assert user.groups == frozenset(["users"])
+        mock_client.authenticate.assert_not_called()
+        mock_cache.set.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_authenticate_user_failure(self, ldap_settings):
@@ -368,6 +398,7 @@ class TestLDAPAuthAdditional:
         mock_client = AsyncMock(spec=LDAPClient)
         mock_cache = AsyncMock(spec=AuthCache)
         mock_cache.get = AsyncMock(return_value=cached_user)
+        mock_client.get_user_groups = AsyncMock(return_value=["users"])
 
         with patch("fastapi_ldap.auth._client", mock_client), patch(
             "fastapi_ldap.auth._cache", mock_cache
@@ -375,6 +406,10 @@ class TestLDAPAuthAdditional:
             user = await get_current_user(credentials)
             assert user == cached_user
             mock_client.authenticate.assert_not_called()
+            mock_client.get_user_groups.assert_called_once_with(
+                "uid=testuser,dc=example,dc=com",
+                username="testuser",
+            )
 
     @pytest.mark.asyncio
     async def test_get_current_user_list_uid(self, ldap_settings):
@@ -416,3 +451,36 @@ class TestGetCurrentUserAdditional:
             user = await get_current_user(credentials)
             assert user.username == "testuser"
 
+
+
+class TestCacheRequiresPassword:
+    @pytest.mark.asyncio
+    async def test_wrong_password_does_not_hit_cache(self):
+        import base64  # noqa: F401
+        from fastapi import FastAPI, Depends
+        from fastapi.testclient import TestClient
+        import fastapi_ldap.auth as auth_mod
+
+        class Stub:
+            async def authenticate(self, username, password):
+                if username == "alice" and password == "correct-horse":
+                    return {"dn": "uid=alice,dc=example,dc=com", "uid": "alice"}
+                return None
+
+            async def get_user_groups(self, user_dn, username=None):
+                return ["admins"]
+
+        app = FastAPI()
+
+        @app.get("/admin")
+        async def admin(user: LDAPUser = Depends(require_groups("admins"))):
+            return {"username": user.username}
+
+        with patch.object(auth_mod, "_client", Stub()), patch.object(
+            auth_mod, "_cache", AuthCache(ttl=300)
+        ):
+            c = TestClient(app, raise_server_exceptions=False)
+            assert c.get("/admin", auth=("alice", "wrong")).status_code == 401
+            assert c.get("/admin", auth=("alice", "correct-horse")).status_code == 200
+            assert c.get("/admin", auth=("alice", "attacker")).status_code == 401
+            assert c.get("/admin", auth=("alice", "correct-horse")).status_code == 200

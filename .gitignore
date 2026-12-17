@@ -9,6 +9,7 @@ develop-eggs/
 dist/
 downloads/
 eggs/
+.serena/
 .eggs/
 lib/
 lib64/
